@@ -490,9 +490,14 @@ def _off_event_loop(fn):
 
     @functools.wraps(fn)
     async def run_off_loop(*args, **kwargs):
-        return await anyio.to_thread.run_sync(
-            lambda: asyncio.run(fn(*args, **kwargs))
-        )
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: asyncio.run(fn(*args, **kwargs))
+            )
+        finally:
+            # A call may have refreshed the Garmin tokens; save them while
+            # this request still has CPU (no-op without GARMIN_TOKEN_SYNC).
+            await anyio.to_thread.run_sync(token_sync.flush)
 
     return run_off_loop
 
@@ -809,7 +814,13 @@ def main():
     if token_sync_enabled:
         # Point GARMINTOKENS at a private copy of the stored tokens, and save
         # garminconnect's refreshed tokens back to the store (see token_sync).
-        token_dir = token_sync.prepare(shared_store, os.getenv("GARMIN_TOKENS_SEED_FILE"))
+        try:
+            token_dir = token_sync.prepare(
+                shared_store, os.getenv("GARMIN_TOKENS_SEED_FILE")
+            )
+        except Exception as exc:
+            print(f"Garmin tokens: could not load them from the store ({exc})", file=sys.stderr)
+            token_dir = None
         if token_dir:
             os.environ["GARMINTOKENS"] = token_dir
             token_sync.start(shared_store, token_dir)

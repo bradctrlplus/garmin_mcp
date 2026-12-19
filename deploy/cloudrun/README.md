@@ -11,7 +11,8 @@ This fork adds two things for a private deployment on Cloud Run:
   (coffee, meals, naps...) next to their Garmin data.
 
 Both keep their state in Firestore (`GARMIN_MCP_STORE=firestore`) so it
-survives instance restarts. Tokens are stored only as SHA-256 hashes.
+survives instance restarts. OAuth tokens are stored only as SHA-256 hashes;
+the Garmin login tokens are stored as they are (see below).
 
 ## Settings
 
@@ -44,7 +45,10 @@ redirect URI is `<GARMIN_MCP_PUBLIC_URL>/oauth/google/callback`.
 Cloud Run has no lasting disk, so `GARMIN_TOKEN_SYNC=store` keeps the Garmin
 tokens in Firestore and saves them again whenever garminconnect refreshes
 them. `GARMIN_TOKENS_SEED_FILE` (the `garmin-tokens-seed` secret) seeds them
-the first time and whenever you sign in to Garmin again.
+the first time and whenever you sign in to Garmin again. A new seed takes
+effect when an instance starts; `setup.sh garmin-login` restarts the service
+for you. Anyone with Firestore access in the project can read these tokens,
+so keep the project to yourself.
 
 ## One-time setup
 

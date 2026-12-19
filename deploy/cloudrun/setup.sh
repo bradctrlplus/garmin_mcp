@@ -13,6 +13,7 @@
 # google-oauth-client-secret secrets.
 set -euo pipefail
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+cd "$(dirname "$0")/../.."   # repository root
 
 PROJECT="${PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
 REGION="${REGION:-us-east1}"
@@ -32,12 +33,17 @@ infra() {
   gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
     artifactregistry.googleapis.com secretmanager.googleapis.com firestore.googleapis.com
 
-  if ! gcloud firestore databases describe --database='(default)' >/dev/null 2>&1; then
+  local db_type
+  db_type="$(gcloud firestore databases describe --database='(default)' --format='value(type)' 2>/dev/null || true)"
+  if [ -z "$db_type" ]; then
     gcloud firestore databases create --database='(default)' --location="$REGION" --type=firestore-native
+  elif [ "$db_type" != "FIRESTORE_NATIVE" ]; then
+    echo "The (default) database is $db_type, not Firestore Native mode"; exit 1
   fi
   for c in pending codes access refresh; do
     gcloud firestore fields ttls update delete_after \
-      --collection-group="garmin_mcp_oauth_${c}" --enable-ttl --async </dev/null || true
+      --collection-group="garmin_mcp_oauth_${c}" --enable-ttl --async </dev/null \
+      || echo "WARNING: could not set the TTL policy on garmin_mcp_oauth_${c}"
   done
 
   if ! gcloud artifacts repositories describe cloud-run-source-deploy --location="$REGION" >/dev/null 2>&1; then
@@ -63,14 +69,34 @@ infra() {
 }
 
 garmin_login() {
-  local dir="$HOME/.garmin-mcp-login"
+  local dir="$HOME/.garmin-mcp-login" tools="$HOME/.garmin-mcp-tools"
   mkdir -p "$dir" && chmod 700 "$dir"
-  command -v uv >/dev/null || pip install --user --quiet uv==0.11.32
-  export PATH="$HOME/.local/bin:$PATH"
-  uv run --frozen garmin-mcp-auth --token-path "$dir" --force-reauth
-  gcloud secrets versions add garmin-tokens-seed --data-file="$dir/garmin_tokens.json" >/dev/null
+  # garmin-mcp-auth writes the tokens and a base64 copy; keep both in $dir
+  # and remove them however this function ends.
+  trap 'rm -rf "$HOME/.garmin-mcp-login"' EXIT
+  export GARMINTOKENS="$dir" GARMINTOKENS_BASE64="$dir/garmin_tokens_base64"
+  if [ ! -x "$tools/bin/uv" ]; then
+    python3 -m venv "$tools" && "$tools/bin/pip" install --quiet uv==0.11.32
+  fi
+  "$tools/bin/uv" run --frozen garmin-mcp-auth --token-path "$dir" --force-reauth
+
+  local new_version
+  new_version="$(gcloud secrets versions add garmin-tokens-seed \
+    --data-file="$dir/garmin_tokens.json" --format='value(name)')"
+  # Disable the older seed versions; only the newest is mounted.
+  gcloud secrets versions list garmin-tokens-seed --filter=state=enabled --format='value(name)' \
+    | while read -r v; do
+        [ "${v##*/}" = "${new_version##*/}" ] || gcloud secrets versions disable "${v##*/}" --secret=garmin-tokens-seed >/dev/null
+      done
   rm -rf "$dir"
-  echo "Garmin tokens saved to Secret Manager (garmin-tokens-seed); local copy removed."
+  echo "Garmin tokens saved to Secret Manager (garmin-tokens-seed); local copies removed."
+
+  # A running service reads the seed only when an instance starts: roll it.
+  if gcloud run services describe "$SERVICE" --region "$REGION" >/dev/null 2>&1; then
+    gcloud run services update "$SERVICE" --region "$REGION" \
+      --update-env-vars "GARMIN_TOKENS_SEED_AT=$(date +%s)" >/dev/null
+    echo "Service restarted with the new Garmin sign-in."
+  fi
 }
 
 deploy() {
