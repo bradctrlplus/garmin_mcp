@@ -91,3 +91,4 @@ def test_tools_round_trip_and_carry_annotations():
     assert call("delete_event", {"event_id": saved["id"]})["deleted"] is True
     assert call("list_events", {"start_date": "2026-12-19"})["count"] == 0
     assert "error" in call("log_event", {"event_type": ""})
+    assert "error" in call("delete_event", {"event_id": "../x"})

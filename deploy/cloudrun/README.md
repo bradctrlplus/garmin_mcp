@@ -28,13 +28,20 @@ survives instance restarts. Tokens are stored only as SHA-256 hashes.
 | `GARMIN_MCP_STORE` | `firestore` |
 | `GARMIN_EVENT_LOG` | `true` |
 | `GARMIN_TZ` | the user's IANA time zone, e.g. `America/New_York` |
+| `GARMIN_MCP_ALLOWED_REDIRECT_URIS` | optional; defaults to claude.ai's connector callback |
+
+Only MCP clients whose redirect URIs are on that list can register or sign in,
+so a sign-in can never hand its code to a client you didn't choose. Removing
+an account from `GARMIN_MCP_ALLOWED_EMAILS` cuts off its tokens on next use.
 
 The Google OAuth client is a "Web application" client whose authorized
 redirect URI is `<GARMIN_MCP_PUBLIC_URL>/oauth/google/callback`.
 
 ## One-time setup (outline)
 
-1. Create a Firestore database in Native mode in the project.
+1. Create a Firestore database in Native mode in the project, with a TTL
+   policy on the `delete_after` field of the `garmin_mcp_oauth_*` collections
+   so expired sign-in records are removed.
 2. Create a service account for the service with `roles/datastore.user` and
    `roles/secretmanager.secretAccessor` on the secrets it reads.
 3. Create the Google OAuth client and store its ID and secret in Secret Manager.

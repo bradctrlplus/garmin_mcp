@@ -85,7 +85,7 @@ def _start(provider):
     query = parse_qs(urlparse(url).query)
     assert url.startswith(google_auth.GOOGLE_AUTH_URL)
     assert query["redirect_uri"] == [PUBLIC + "/oauth/google/callback"]
-    assert query["login_hint"] == ["me@example.com"]
+    assert "login_hint" not in query
     return client, query["state"][0]
 
 
@@ -164,7 +164,7 @@ def test_only_hashes_are_stored():
     code_value = parse_qs(urlparse(redirect).query)["code"][0]
     code = asyncio.run(provider.load_authorization_code(client, code_value))
     tokens = asyncio.run(provider.exchange_authorization_code(client, code))
-    dump = json.dumps(provider.store._data)
+    dump = json.dumps(provider.store._data, default=str)
     assert tokens.access_token not in dump and tokens.refresh_token not in dump
 
 
@@ -191,3 +191,57 @@ def test_mode_from_env(monkeypatch):
     monkeypatch.setenv("GARMIN_MCP_AUTH", "basic")
     with pytest.raises(ValueError):
         google_auth.mode_from_env()
+
+
+def test_clients_with_other_redirect_uris_are_refused():
+    from mcp.server.auth.provider import AuthorizeError, RegistrationError
+
+    provider, _ = _provider()
+    evil = OAuthClientInformationFull(
+        client_id="evil",
+        redirect_uris=[AnyUrl("https://evil.example/cb")],
+        token_endpoint_auth_method="none",
+    )
+    with pytest.raises(RegistrationError):
+        asyncio.run(provider.register_client(evil))
+    params = _params().model_copy(update={"redirect_uri": AnyUrl("https://evil.example/cb")})
+    with pytest.raises(AuthorizeError):
+        asyncio.run(provider.authorize(_client(), params))
+
+
+def _signed_in_tokens(provider):
+    client, state = _start(provider)
+    redirect = provider.complete_google_sign_in(state, "code")
+    code_value = parse_qs(urlparse(redirect).query)["code"][0]
+    code = asyncio.run(provider.load_authorization_code(client, code_value))
+    return client, asyncio.run(provider.exchange_authorization_code(client, code))
+
+
+def test_removing_an_account_cuts_off_its_tokens():
+    provider, _ = _provider()
+    client, tokens = _signed_in_tokens(provider)
+    provider.config = google_auth.GoogleAuthConfig(
+        PUBLIC, frozenset({"someone@else.com"}), GOOGLE_CLIENT, "secret"
+    )
+    assert asyncio.run(provider.load_access_token(tokens.access_token)) is None
+    assert asyncio.run(provider.load_refresh_token(client, tokens.refresh_token)) is None
+
+
+def test_refresh_and_revoke_retire_the_old_access_token():
+    provider, _ = _provider()
+    client, tokens = _signed_in_tokens(provider)
+    refresh = asyncio.run(provider.load_refresh_token(client, tokens.refresh_token))
+    rotated = asyncio.run(provider.exchange_refresh_token(client, refresh, []))
+    assert asyncio.run(provider.load_access_token(tokens.access_token)) is None
+
+    new_refresh = asyncio.run(provider.load_refresh_token(client, rotated.refresh_token))
+    asyncio.run(provider.revoke_token(new_refresh))
+    assert asyncio.run(provider.load_access_token(rotated.access_token)) is None
+
+
+def test_codes_are_not_stored_in_plain_text():
+    provider, _ = _provider()
+    client, state = _start(provider)
+    redirect = provider.complete_google_sign_in(state, "code")
+    code_value = parse_qs(urlparse(redirect).query)["code"][0]
+    assert code_value not in json.dumps(provider.store._data, default=str)

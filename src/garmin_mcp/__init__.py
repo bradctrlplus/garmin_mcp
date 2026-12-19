@@ -920,8 +920,8 @@ def main():
         if oauth_provider is not None:
             google_auth.install_callback_route(fastmcp, oauth_provider)
             print(
-                "OAuth sign-in through Google is on; allowed accounts: "
-                + ", ".join(sorted(auth_config.allowed_emails)),
+                f"OAuth sign-in through Google is on for "
+                f"{len(auth_config.allowed_emails)} allowed account(s).",
                 file=sys.stderr,
             )
         elif http_token:

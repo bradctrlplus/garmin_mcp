@@ -36,3 +36,14 @@ def test_callback_rejects_unknown_state():
         assert resp.status_code == 400
         resp = client.get("/oauth/google/callback?error=access_denied")
         assert resp.status_code == 400
+
+
+def test_registration_only_accepts_allowlisted_redirects():
+    with TestClient(_app()) as client:
+        bad = client.post("/register", json={"redirect_uris": ["https://evil.example/cb"],
+                                              "token_endpoint_auth_method": "none"})
+        assert bad.status_code == 400
+        good = client.post("/register", json={
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+            "token_endpoint_auth_method": "none"})
+        assert good.status_code == 201

@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import secrets
 from typing import Any, Dict, Optional
 
@@ -27,6 +28,8 @@ COLLECTION = "events"
 _MAX_TYPE_LEN = 64
 _MAX_NOTE_LEN = 2000
 _MAX_RANGE_DAYS = 366
+_MAX_EVENTS = 5000
+_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 store = None  # set by configure()
 
@@ -136,7 +139,13 @@ def list_events_between(
     tz = _tz()
     lo = datetime.datetime.combine(start, datetime.time.min, tz)
     hi = datetime.datetime.combine(end + datetime.timedelta(days=1), datetime.time.min, tz)
-    docs = store.query_range(COLLECTION, "at_epoch_ms", _epoch_ms(lo), _epoch_ms(hi))
+    docs = store.query_range(
+        COLLECTION, "at_epoch_ms", _epoch_ms(lo), _epoch_ms(hi), limit=_MAX_EVENTS
+    )
+    if len(docs) >= _MAX_EVENTS:
+        raise ValueError(
+            f"More than {_MAX_EVENTS} events in that range; ask for fewer days"
+        )
     kind = _clean_type(event_type) if event_type else None
     return [_public(d) for d in docs if kind is None or d.get("type") == kind]
 
@@ -166,6 +175,8 @@ def register_tools(app):
                 "nap", "medication", "workout", "travel".
             at: When it happened: "YYYY-MM-DDTHH:MM" in the user's local time
                 (GARMIN_TZ), a timestamp with a UTC offset, or omit for now.
+                A date alone ("YYYY-MM-DD") is saved at 12:00 local time;
+                ask the user for the time when it matters.
             note: Optional free-text details ("double espresso", "pizza").
             duration_minutes: Optional length of the event in minutes.
         """
@@ -211,7 +222,10 @@ def register_tools(app):
         """
         if store is None:
             return json.dumps({"error": "event log is not configured"})
-        deleted = store.delete(COLLECTION, (event_id or "").strip())
+        event_id = (event_id or "").strip().lower()
+        if not _ID_RE.match(event_id):
+            return json.dumps({"error": f"Invalid event_id {event_id!r}"})
+        deleted = store.delete(COLLECTION, event_id)
         return json.dumps({"deleted": deleted, "id": event_id})
 
     return app
