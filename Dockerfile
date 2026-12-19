@@ -4,23 +4,25 @@ FROM python:3.12-slim
 # Set working directory
 WORKDIR /app
 
-# Install uv for faster dependency management
-# https://github.com/astral-sh/uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Install a pinned uv from PyPI (https://github.com/astral-sh/uv) so builds
+# don't change when a new uv image is tagged "latest".
+RUN pip install --no-cache-dir uv==0.11.32
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    UV_SYSTEM_PYTHON=1
+    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH"
 
 # Copy dependency files and README first for better layer caching
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 
-# Copy the application source code (needed for editable install)
+# Copy the application source code
 COPY src/ ./src/
 
-# Install dependencies using uv
-RUN uv pip install -e .
+# Install exactly the versions in uv.lock (fails if the lock is out of date).
+# The cloudrun extra adds the Firestore client for GARMIN_MCP_STORE=firestore.
+RUN uv sync --frozen --no-dev --no-editable --extra cloudrun
 
 # Copy test files (optional, for testing in container)
 COPY tests/ ./tests/

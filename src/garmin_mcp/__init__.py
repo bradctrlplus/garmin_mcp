@@ -37,6 +37,9 @@ from garmin_mcp import workout_builders
 from garmin_mcp import courses
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
+from garmin_mcp import event_log
+from garmin_mcp import google_auth
+from garmin_mcp import kvstore
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
@@ -538,10 +541,10 @@ class _ToolFilter:
             self._seen.add(name.lower())
             if self._allowed(name):
                 annotations = annotations_for(name)
-                if annotations is None:
-                    self._unannotated.add(name)
-                else:
+                if annotations is not None:
                     kwargs.setdefault("annotations", annotations)
+                elif kwargs.get("annotations") is None:
+                    self._unannotated.add(name)
                 decorator = self._app.tool(*args, **kwargs)
                 decorator(_off_event_loop(fn))
                 return fn
@@ -770,6 +773,24 @@ def main():
         enabled_tools, disabled_tools = _resolve_tool_filters()
         transport, http_host, http_port = _parse_transport_config()
         stateless_http = _resolve_stateless_http()
+        # Optional extras: OAuth sign-in through Google, and the personal
+        # event log. Both keep their state in the store from GARMIN_MCP_STORE.
+        auth_mode = google_auth.mode_from_env()
+        event_log_enabled = event_log.enabled_from_env()
+        auth_config = None
+        if auth_mode == "google":
+            if transport == "stdio":
+                raise ValueError("GARMIN_MCP_AUTH=google needs an HTTP transport")
+            from garmin_mcp import http_auth as _http_auth
+
+            if _http_auth.resolve_http_token():
+                raise ValueError(
+                    "Set either GARMIN_MCP_AUTH=google or GARMIN_MCP_HTTP_TOKEN, not both"
+                )
+            auth_config = google_auth.config_from_env()
+        shared_store = (
+            kvstore.store_from_env() if (auth_config or event_log_enabled) else None
+        )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
@@ -804,11 +825,20 @@ def main():
 
     # Create the MCP app, wrapped so the env-var filter can drop tools.
     # host/port only matter for the HTTP transports; stdio ignores them.
+    auth_kwargs = {}
+    oauth_provider = None
+    if auth_config is not None:
+        oauth_provider = google_auth.GoogleOAuthProvider(auth_config, shared_store)
+        auth_kwargs = {
+            "auth": google_auth.auth_settings(auth_config),
+            "auth_server_provider": oauth_provider,
+        }
     fastmcp = FastMCP(
         "Garmin Connect v1.0",
         host=http_host,
         port=http_port,
         stateless_http=stateless_http,
+        **auth_kwargs,
     )
     app = _ToolFilter(fastmcp, enabled_tools, disabled_tools, profile_tools)
     if profile_tools is not None:
@@ -842,6 +872,9 @@ def main():
     app = courses.register_tools(app)
     app = activity_analysis.register_tools(app)
     app = calendar_events.register_tools(app)
+    if event_log_enabled:
+        event_log.configure(shared_store)
+        app = event_log.register_tools(app)
 
     # Register resources (workout templates)
     app = workout_templates.register_resources(app)
@@ -884,7 +917,14 @@ def main():
         from garmin_mcp import http_auth
 
         http_token = http_auth.resolve_http_token()
-        if http_token:
+        if oauth_provider is not None:
+            google_auth.install_callback_route(fastmcp, oauth_provider)
+            print(
+                f"OAuth sign-in through Google is on for "
+                f"{len(auth_config.allowed_emails)} allowed account(s).",
+                file=sys.stderr,
+            )
+        elif http_token:
             http_auth.install_http_bearer_auth(fastmcp, http_token)
             print(
                 "HTTP requests must send 'Authorization: Bearer <GARMIN_MCP_HTTP_TOKEN>'; "
