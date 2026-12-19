@@ -40,6 +40,7 @@ from garmin_mcp import calendar_events
 from garmin_mcp import event_log
 from garmin_mcp import google_auth
 from garmin_mcp import kvstore
+from garmin_mcp import token_sync
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
@@ -788,8 +789,11 @@ def main():
                     "Set either GARMIN_MCP_AUTH=google or GARMIN_MCP_HTTP_TOKEN, not both"
                 )
             auth_config = google_auth.config_from_env()
+        token_sync_enabled = token_sync.enabled_from_env()
         shared_store = (
-            kvstore.store_from_env() if (auth_config or event_log_enabled) else None
+            kvstore.store_from_env()
+            if (auth_config or event_log_enabled or token_sync_enabled)
+            else None
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -802,6 +806,19 @@ def main():
     # failing well before a client's own initialize timeout would matter
     # again on a later call.
     pending_client = _PendingGarminClient(timeout=90.0)
+    if token_sync_enabled:
+        # Point GARMINTOKENS at a private copy of the stored tokens, and save
+        # garminconnect's refreshed tokens back to the store (see token_sync).
+        token_dir = token_sync.prepare(shared_store, os.getenv("GARMIN_TOKENS_SEED_FILE"))
+        if token_dir:
+            os.environ["GARMINTOKENS"] = token_dir
+            token_sync.start(shared_store, token_dir)
+        else:
+            print(
+                "Garmin tokens: none in the store and no GARMIN_TOKENS_SEED_FILE; "
+                "run garmin-mcp-auth and store its garmin_tokens.json as the seed.",
+                file=sys.stderr,
+            )
     pending_client.start(lambda: init_api(email, password))
     garmin_client = _GarminProxy(pending_client)
 

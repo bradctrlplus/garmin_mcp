@@ -28,6 +28,8 @@ survives instance restarts. Tokens are stored only as SHA-256 hashes.
 | `GARMIN_MCP_STORE` | `firestore` |
 | `GARMIN_EVENT_LOG` | `true` |
 | `GARMIN_TZ` | the user's IANA time zone, e.g. `America/New_York` |
+| `GARMIN_TOKEN_SYNC` | `store` |
+| `GARMIN_TOKENS_SEED_FILE` | `/seed/garmin_tokens.json` (Secret Manager mount) |
 | `GARMIN_MCP_ALLOWED_REDIRECT_URIS` | optional; defaults to claude.ai's connector callback |
 
 Only MCP clients whose redirect URIs are on that list can register or sign in,
@@ -37,21 +39,32 @@ an account from `GARMIN_MCP_ALLOWED_EMAILS` cuts off its tokens on next use.
 The Google OAuth client is a "Web application" client whose authorized
 redirect URI is `<GARMIN_MCP_PUBLIC_URL>/oauth/google/callback`.
 
-## One-time setup (outline)
+## Garmin login tokens
 
-1. Create a Firestore database in Native mode in the project, with a TTL
-   policy on the `delete_after` field of the `garmin_mcp_oauth_*` collections
-   so expired sign-in records are removed.
-2. Create a service account for the service with `roles/datastore.user` and
-   `roles/secretmanager.secretAccessor` on the secrets it reads.
-3. Create the Google OAuth client and store its ID and secret in Secret Manager.
-4. Store the Garmin login tokens made by `garmin-mcp-auth` in Secret Manager
-   and mount them at the `GARMINTOKENS` path.
-5. Deploy from source (Cloud Build builds this Dockerfile into Artifact
-   Registry), with `--max-instances=1` and `--min-instances=0` to stay in the
-   free tier, and `--allow-unauthenticated` so MCP clients can reach the OAuth
-   endpoints; every MCP request still needs a token from step 3's sign-in.
-6. In claude.ai, add a custom connector with the URL `<public URL>/mcp`.
+Cloud Run has no lasting disk, so `GARMIN_TOKEN_SYNC=store` keeps the Garmin
+tokens in Firestore and saves them again whenever garminconnect refreshes
+them. `GARMIN_TOKENS_SEED_FILE` (the `garmin-tokens-seed` secret) seeds them
+the first time and whenever you sign in to Garmin again.
+
+## One-time setup
+
+Run these in Google Cloud Shell from a clone of this repository.
+
+1. `PROJECT=<project-id> deploy/cloudrun/setup.sh infra` enables the APIs and
+   creates the Firestore database (with TTL policies on `delete_after`), the
+   Artifact Registry repository, the `garmin-mcp-run` service account and
+   three empty secrets. It prints the service URL and the OAuth redirect URI.
+2. In the console, under Google Auth Platform: set up branding (External,
+   Testing, with your account as a test user), then create a "Web application"
+   client with the printed redirect URI. Add its ID and secret as versions of
+   `google-oauth-client-id` and `google-oauth-client-secret`.
+3. `deploy/cloudrun/setup.sh garmin-login` asks for your Garmin email,
+   password and MFA code, stores the tokens in `garmin-tokens-seed` and deletes
+   the local copy.
+4. `ALLOWED_EMAILS=<you@gmail.com> deploy/cloudrun/setup.sh deploy` builds
+   this Dockerfile with Cloud Build and deploys it with one instance at most.
+   It ends by printing `status`: `/healthz`, `/readyz` and a 401 from `/mcp`.
+5. In claude.ai, add a custom connector with the printed `/mcp` URL.
 
 `/healthz` and `/readyz` stay open for probes; they reveal only "up" and
 "logged in".
