@@ -77,7 +77,7 @@ Run these in Google Cloud Shell from a clone of this repository.
 6. `deploy/cloudrun/setup.sh sync-job` creates the nightly Garmin copy job and
    its schedule (run `infra` again first if it was set up before this job
    existed, to enable Cloud Scheduler). `deploy/cloudrun/setup.sh sync-now 90`
-   copies the last 90 days once.
+   copies the last 90 days once, in 30-day runs.
 
 `/healthz` and `/readyz` stay open for probes; they reveal only "up" and
 "logged in".
@@ -121,7 +121,10 @@ data) into Firestore: one `garmin_days` document per date with the main numbers
 respiration, training readiness, hydration), Garmin's full answer per date and
 item in `garmin_raw`, and one document per activity, weigh-in and blood
 pressure reading. Each run is recorded in `garmin_sync_runs`. It uses the same
-stored Garmin tokens as the service and saves refreshed ones back. It prints
+stored Garmin tokens as the service and saves refreshed ones back every
+minute. It stops early if Garmin rejects the sign-in or rate-limits it; a
+single item that fails is recorded in the run and doesn't fail the job, so
+Cloud Run retries only runs that couldn't start or copied nothing. It prints
 only counts and item names. No model runs in it.
 
 The read tools `list_garmin_days`, `list_garmin_activities`,

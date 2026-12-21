@@ -58,7 +58,10 @@ _LOOKBACK_DAYS = 14  # closed spans longer than this are flagged long_span
 _DUP_WINDOW_MS = 10 * 60 * 1000
 _ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _METRIC_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
-_NUMBER_RE = re.compile(r"^\s*(<=|>=|<|>)?\s*([-+]?\d+(?:[.,]\d+)?)\s*$")
+_NUMBER_RE = re.compile(
+    r"^\s*(<=|>=|<|>)?\s*([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*$"
+)
+_MAX_HISTORY_CHARS = 200_000  # keeps an event well under Firestore's 1 MiB
 
 store = None  # set by configure()
 
@@ -186,7 +189,8 @@ def resolve_time(
 
 
 def _utc_now_iso() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    # Microseconds: this value is also the token update_event checks for edits.
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
 
 
 # --- validation ----------------------------------------------------------------
@@ -518,6 +522,8 @@ def update_event(
         doc["precision"] = _clean_choice(precision, PRECISIONS, "precision") or "exact"
     if status is not None:
         doc["status"] = _clean_choice(status, STATUSES, "status") or doc["status"]
+    elif end is not None and doc.get("status") == "open":
+        doc["status"] = "done"  # an end time closes an open episode
 
     if at is not None or end is not None or tz is not None or clear_end:
         zone = _zone(tz) if tz else _zone(doc.get("tz") or _tz_name(_home_tz()))
@@ -542,7 +548,10 @@ def update_event(
         return _public(doc)
     history = list(doc.get("history") or [])
     history.append({"at_utc": doc.get("updated_utc"), "previous": changed})
-    doc["history"] = history[-_MAX_HISTORY:]
+    history = history[-_MAX_HISTORY:]
+    while len(history) > 1 and len(json.dumps(history, default=str)) > _MAX_HISTORY_CHARS:
+        history.pop(0)
+    doc["history"] = history
     doc["schema_version"] = SCHEMA_VERSION
     doc["updated_utc"] = _utc_now_iso()
     db.put(COLLECTION, event_id, doc)
@@ -603,8 +612,8 @@ def list_events_between(
         end = doc.get("end_ms")
         if end is None:
             end = max(now_ms, start) if doc.get("status") == "open" else start
-        if end < lo:
-            continue
+        if end < lo or (end == lo and end > start):
+            continue  # a span ending exactly at midnight belongs to the day before
         if kind and doc.get("type") != kind:
             continue
         if status and doc.get("status") != status:
@@ -635,10 +644,12 @@ def _clean_metric(metric: str) -> str:
 
 
 def _parse_number(value_text: str) -> Tuple[Optional[str], Optional[float]]:
+    """Comparator and number. Commas are thousands separators ("12,500");
+    anything else (such as a decimal comma) leaves the number unset."""
     match = _NUMBER_RE.match(value_text)
     if not match:
         return None, None
-    return match.group(1), float(match.group(2).replace(",", "."))
+    return match.group(1), float(match.group(2).replace(",", ""))
 
 
 _M_FIELDS = ("id", "metric", "value_text", "value", "comparator", "unit", "at_local",
@@ -916,8 +927,11 @@ def register_tools(app):
     async def list_open_events_tool() -> str:
         """List open episodes (symptoms, injuries, travel) and pending events
         (lab draws waiting for results)."""
-        events = list_open()
-        return _ok({"count": len(events), "events": events})
+        try:
+            events = list_open()
+            return _ok({"count": len(events), "events": events})
+        except (ValueError, RuntimeError) as e:
+            return _err(e)
 
     @app.tool(name="delete_event", annotations=_DELETE)
     async def delete_event_tool(event_id: str) -> str:

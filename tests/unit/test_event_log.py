@@ -247,6 +247,39 @@ def test_measurement_checks():
         event_log.list_measurements_between()
 
 
+def test_commas_are_thousands_separators_never_decimals():
+    assert event_log._parse_number("12,500") == (None, 12500.0)
+    assert event_log._parse_number("1,234.5") == (None, 1234.5)
+    assert event_log._parse_number(">=1,000") == (">=", 1000.0)
+    assert event_log._parse_number("4,5") == (None, None)  # ambiguous: left unset
+    saved = event_log.save_measurement("platelets", "250,000", unit="/uL")["saved"]
+    assert saved["value"] == 250000.0 and saved["value_text"] == "250,000"
+
+
+def test_a_span_ending_at_midnight_stays_on_its_own_day():
+    nap = event_log.add_event("nap", at="2026-12-19T23:00", end="2026-12-20T00:00")
+    assert [e["id"] for e in event_log.list_events_between("2026-12-19")] == [nap["id"]]
+    assert event_log.list_events_between("2026-12-20") == []
+
+
+def test_an_end_time_closes_an_open_episode():
+    episode = event_log.add_event("injury", at="2026-12-15T10:00", details={"where": "knee"})
+    closed = event_log.update_event(episode["id"], episode["updated"], end="2026-12-18T10:00")
+    assert closed["status"] == "done"
+    assert event_log.list_open() == []
+
+
+def test_edit_history_stays_under_the_document_limit(monkeypatch):
+    monkeypatch.setattr(event_log, "_MAX_HISTORY_CHARS", 30_000)
+    event = event_log.add_event("food", at="2026-12-19T12:00")
+    for i in range(10):
+        event = event_log.update_event(event["id"], event["updated"],
+                                       details={"blob": f"{i}" + "x" * 9_000})
+    assert event["edits"] < 10
+    doc = event_log.store.get("events", event["id"])
+    assert len(json.dumps(doc["history"])) <= 30_000
+
+
 # --- privacy ---------------------------------------------------------------------
 
 def test_health_text_never_reaches_logs_output_or_errors(caplog, capsys):

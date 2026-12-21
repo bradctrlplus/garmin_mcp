@@ -125,9 +125,16 @@ deploy() {
   status
 }
 
+# The service's current image, pinned to its digest when Cloud Run reports one.
 service_image() {
-  gcloud run services describe "$SERVICE" --region "$REGION" \
-    --format='value(spec.template.spec.containers[0].image)'
+  local image rev digest
+  image="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+    --format='value(spec.template.spec.containers[0].image)')"
+  rev="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+    --format='value(status.latestReadyRevisionName)')"
+  digest="$( [ -n "$rev" ] && gcloud run revisions describe "$rev" --region "$REGION" \
+    --format='value(status.imageDigest)' 2>/dev/null || true)"
+  echo "${digest:-$image}"
 }
 
 # The nightly Garmin copy: a Cloud Run job (the service's image, running
@@ -137,7 +144,7 @@ sync_job() {
   [ -n "$image" ] || { echo "Deploy the service first (setup.sh deploy)"; exit 1; }
   gcloud run jobs deploy "$JOB" --region "$REGION" --image "$image" \
     --service-account "$SA" --command garmin-mcp-sync \
-    --tasks 1 --max-retries 1 --task-timeout 15m --memory 512Mi --cpu 1 \
+    --tasks 1 --max-retries 1 --task-timeout 60m --memory 512Mi --cpu 1 \
     --set-env-vars "^|^GARMIN_MCP_STORE=firestore|GARMIN_TOKEN_SYNC=store|GARMIN_TOKENS_SEED_FILE=/seed/garmin_tokens.json|GARMIN_TZ=${TZ_NAME}|GARMIN_SYNC_DAYS=4" \
     --set-secrets "/seed/garmin_tokens.json=garmin-tokens-seed:latest"
   # Let the service account start the job; Cloud Scheduler signs in as it.
@@ -153,9 +160,21 @@ sync_job() {
 }
 
 # Run the copy once now. Optional first argument: how many days back (default 4).
+# Longer windows run as 30-day chunks, each well inside the job's time limit.
 sync_now() {
-  local days="${1:-4}"
-  gcloud run jobs execute "$JOB" --region "$REGION" --wait --args="--days,${days}"
+  local days="${1:-4}" chunk=30 end start
+  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 366 ] \
+    || { echo "days must be 1 to 366"; exit 1; }
+  end="$(TZ="$TZ_NAME" date +%F)"
+  while [ "$days" -gt 0 ]; do
+    local n=$(( days < chunk ? days : chunk ))
+    start="$(date -d "$end -$(( n - 1 )) days" +%F)"
+    echo "Copying $start to $end..."
+    gcloud run jobs execute "$JOB" --region "$REGION" --wait \
+      --args="--start,${start},--end,${end}"
+    end="$(date -d "$start -1 day" +%F)"
+    days=$(( days - n ))
+  done
 }
 
 status() {

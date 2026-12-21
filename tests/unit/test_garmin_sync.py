@@ -177,9 +177,53 @@ def test_main_reports_failed_items_without_their_messages(monkeypatch, capsys):
     monkeypatch.delenv("GARMIN_TOKEN_SYNC", raising=False)
     monkeypatch.setattr(garmin_mcp, "init_api",
                         lambda email, password: FakeGarmin(fail={"get_hrv_data"}))
-    assert garmin_sync.main(["--days", "1", "--pause", "0"]) == 1
+    # A single failed item is recorded but doesn't make Cloud Run retry the job.
+    assert garmin_sync.main(["--days", "1", "--pause", "0"]) == 0
     err = capsys.readouterr().err
     assert "hrv" in err and "/secret/url" not in err
+
+
+def test_a_rejected_sign_in_stops_the_run():
+    from garminconnect import GarminConnectAuthenticationError
+
+    class Rejected(FakeGarmin):
+        def get_user_summary(self, d):
+            self.calls.append("get_user_summary")
+            raise GarminConnectAuthenticationError("401")
+
+    client = Rejected()
+    record = _run(MemoryStore(), client, days=3)
+    assert record["stopped"] == "GarminConnectAuthenticationError"
+    assert client.calls == ["get_user_summary"]  # nothing after the rejection
+    assert record["ok"] is False
+
+
+def test_main_saves_refreshed_tokens_back(monkeypatch, tmp_path):
+    from garmin_mcp import kvstore, token_sync
+
+    store = MemoryStore()
+    store.put(token_sync.COLLECTION, token_sync.KEY,
+              {"tokens": json.dumps({"di_refresh_token": "old"}), "seed_sha": None})
+    monkeypatch.setattr(kvstore, "store_from_env", lambda: store)
+    monkeypatch.setenv("GARMIN_TOKEN_SYNC", "store")
+    monkeypatch.delenv("GARMIN_TOKENS_SEED_FILE", raising=False)
+    monkeypatch.setattr(token_sync, "start", lambda db, d: token_sync._active.update(
+        store=db, dir=d, last=token_sync._read(f"{d}/{token_sync.TOKEN_FILE}"), seed_sha=None))
+
+    def login(email, password):
+        import os
+        path = os.path.join(os.environ["GARMINTOKENS"], token_sync.TOKEN_FILE)
+        with open(path, "w") as fh:
+            fh.write(json.dumps({"di_refresh_token": "new"}))
+        return FakeGarmin()
+
+    monkeypatch.setattr(garmin_mcp, "init_api", login)
+    try:
+        assert garmin_sync.main(["--days", "1", "--pause", "0"]) == 0
+    finally:
+        token_sync._active.clear()
+    saved = json.loads(store.get(token_sync.COLLECTION, token_sync.KEY)["tokens"])
+    assert saved["di_refresh_token"] == "new"
 
 
 def test_main_stops_when_sign_in_fails(monkeypatch):

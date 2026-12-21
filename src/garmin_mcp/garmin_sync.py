@@ -285,16 +285,21 @@ def run(
     errors: List[Dict[str, str]] = []
     counts = {"days": 0, "raw": 0, "activities": 0, "weigh_ins": 0, "blood_pressure": 0}
     calls = 0
+    stopped: Optional[str] = None
 
     def call(item: str, date: str, method: str, *args):
-        nonlocal calls
+        nonlocal calls, stopped
+        if stopped:
+            return None, False
         if calls:
             sleep(pause)
         calls += 1
         try:
             return getattr(client, method)(*args), True
-        except Exception as exc:  # one failed item never stops the run
+        except Exception as exc:  # one failed item doesn't stop the run...
             errors.append(_error(item, date, exc))
+            if _is_fatal(exc):  # ...but a rejected sign-in or a rate limit does
+                stopped = type(exc).__name__
             return None, False
 
     # Body Battery comes as one list for the whole window.
@@ -360,10 +365,23 @@ def run(
         "calls": calls,
         "counts": counts,
         "errors": errors[:200],
+        "stopped": stopped,
         "ok": not errors,
     }
     db.put(RUNS, record["id"], record)
     return record
+
+
+def _is_fatal(exc: Exception) -> bool:
+    """Sign-in rejected or rate-limited: further calls would fail the same way."""
+    try:
+        from garminconnect import (  # type: ignore
+            GarminConnectAuthenticationError,
+            GarminConnectTooManyRequestsError,
+        )
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(exc, (GarminConnectAuthenticationError, GarminConnectTooManyRequestsError))
 
 
 def window(days: int, today: Optional[datetime.date] = None):
@@ -382,7 +400,11 @@ def _default_days() -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """Entry point for garmin-mcp-sync. Exit code 0 when every item copied."""
+    """Entry point for garmin-mcp-sync.
+
+    Exit codes: 0 when the copy ran (single failed items are recorded in the
+    run document), 1 when Garmin stopped it or nothing was copied, 2 when it
+    couldn't start (settings, store or sign-in)."""
     parser = argparse.ArgumentParser(
         prog="garmin-mcp-sync",
         description="Copy recent Garmin data into the server's store (GARMIN_MCP_STORE).",
@@ -419,8 +441,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Garmin copy: {exc}", file=sys.stderr)
         return 2
 
-    seed_doc = (db.get(token_sync.COLLECTION, token_sync.KEY) or {}) if token_dir else {}
-    last = token_sync._read(os.path.join(token_dir, token_sync.TOKEN_FILE)) if token_dir else None
+    if token_dir:
+        # Save refreshed tokens every minute, not only at the end, so a run the
+        # job's timeout cuts short doesn't lose a refresh.
+        token_sync.start(db, token_dir)
     try:
         client = init_api(email, password)
         if client is None:
@@ -429,7 +453,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         record = run(db, client, start, end, pause=args.pause)
     finally:
         if token_dir:
-            token_sync.sync_once(db, token_dir, last, seed_doc.get("seed_sha"))
+            token_sync.flush()
 
     print(
         f"Garmin copy {record['start_date']}..{record['end_date']}: "
@@ -438,7 +462,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         + (": " + ", ".join(sorted({e['item'] for e in record['errors']})) if record["errors"] else ""),
         file=sys.stderr,
     )
-    return 0 if record["ok"] else 1
+    if record["stopped"]:
+        print(f"Garmin copy stopped early: {record['stopped']}.", file=sys.stderr)
+        return 1
+    if record["calls"] and len(record["errors"]) >= record["calls"]:
+        return 1  # nothing copied
+    # Single failed items are recorded in garmin_sync_runs; don't make Cloud Run
+    # retry the whole job for them.
+    return 0
 
 
 # --- read tools (the copy only) ------------------------------------------------
