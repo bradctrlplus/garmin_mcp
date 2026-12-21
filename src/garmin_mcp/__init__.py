@@ -38,6 +38,7 @@ from garmin_mcp import courses
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
 from garmin_mcp import event_log
+from garmin_mcp import garmin_sync
 from garmin_mcp import google_auth
 from garmin_mcp import kvstore
 from garmin_mcp import token_sync
@@ -903,6 +904,12 @@ def main():
     if event_log_enabled:
         event_log.configure(shared_store)
         app = event_log.register_tools(app)
+        # The nightly Garmin copy (garmin-mcp-sync) writes to the same store.
+        garmin_sync.configure(shared_store)
+        app = garmin_sync.register_tools(app)
+        # Tool arguments carry the user's health notes; the MCP library prints
+        # whole requests only at DEBUG, so never let it run below INFO.
+        event_log.quiet_protocol_logs()
 
     # Register resources (workout templates)
     app = workout_templates.register_resources(app)
