@@ -54,7 +54,7 @@ def resolve_local_time(value: Optional[str]) -> datetime.datetime:
             dt = datetime.datetime.fromisoformat(text)
     except ValueError as e:
         raise ValueError(
-            f"Invalid date/time {value!r}: use YYYY-MM-DD or "
+            "Invalid date/time: use YYYY-MM-DD or "
             "YYYY-MM-DDTHH:MM[:SS] (optionally with a UTC offset)"
         ) from e
 

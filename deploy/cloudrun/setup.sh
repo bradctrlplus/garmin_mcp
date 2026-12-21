@@ -6,6 +6,8 @@
 #   PROJECT=my-project ALLOWED_EMAILS=me@gmail.com deploy/cloudrun/setup.sh infra
 #   deploy/cloudrun/setup.sh garmin-login     # you type your Garmin password and code
 #   deploy/cloudrun/setup.sh deploy
+#   deploy/cloudrun/setup.sh sync-job         # nightly Garmin copy + its schedule
+#   deploy/cloudrun/setup.sh sync-now [days]  # run the copy once (e.g. 90 to backfill)
 #   deploy/cloudrun/setup.sh status
 #
 # Between infra and deploy, create the Google OAuth client (see README.md) and
@@ -19,6 +21,9 @@ PROJECT="${PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
 REGION="${REGION:-us-east1}"
 SERVICE="${SERVICE:-garmin-mcp}"
 TZ_NAME="${GARMIN_TZ:-America/New_York}"
+JOB="${JOB:-garmin-mcp-sync}"
+SCHEDULE_NAME="${SCHEDULE_NAME:-garmin-mcp-nightly}"
+SYNC_SCHEDULE="${SYNC_SCHEDULE:-30 23 * * *}"   # 11:30 PM in TZ_NAME
 SA_NAME="garmin-mcp-run"
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 SECRETS=(google-oauth-client-id google-oauth-client-secret garmin-tokens-seed)
@@ -31,7 +36,8 @@ public_url() { echo "https://${SERVICE}-$(project_number).${REGION}.run.app"; }
 
 infra() {
   gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
-    artifactregistry.googleapis.com secretmanager.googleapis.com firestore.googleapis.com
+    artifactregistry.googleapis.com secretmanager.googleapis.com firestore.googleapis.com \
+    cloudscheduler.googleapis.com
 
   local db_type
   db_type="$(gcloud firestore databases describe --database='(default)' --format='value(type)' 2>/dev/null || true)"
@@ -111,7 +117,64 @@ deploy() {
     --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 --port 8080 \
     --set-env-vars "^|^GARMIN_MCP_TRANSPORT=streamable-http|GARMIN_MCP_STATELESS_HTTP=true|GARMIN_MCP_HOST=0.0.0.0|GARMIN_MCP_PORT=8080|GARMIN_MCP_AUTH=google|GARMIN_MCP_PUBLIC_URL=${url}|GARMIN_MCP_ALLOWED_EMAILS=${ALLOWED_EMAILS}|GARMIN_MCP_STORE=firestore|GARMIN_EVENT_LOG=true|GARMIN_TOKEN_SYNC=store|GARMIN_TOKENS_SEED_FILE=/seed/garmin_tokens.json|GARMIN_TZ=${TZ_NAME}" \
     --set-secrets "GOOGLE_OAUTH_CLIENT_ID=google-oauth-client-id:latest,GOOGLE_OAUTH_CLIENT_SECRET=google-oauth-client-secret:latest,/seed/garmin_tokens.json=garmin-tokens-seed:latest"
+  # Keep the nightly copy on the same code as the service.
+  if gcloud run jobs describe "$JOB" --region "$REGION" >/dev/null 2>&1; then
+    gcloud run jobs update "$JOB" --region "$REGION" --image "$(service_image)" >/dev/null
+    echo "Nightly copy job updated to the new image."
+  fi
   status
+}
+
+# The service's current image, pinned to its digest when Cloud Run reports one.
+service_image() {
+  local image rev digest
+  image="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+    --format='value(spec.template.spec.containers[0].image)')"
+  rev="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+    --format='value(status.latestReadyRevisionName)')"
+  digest="$( [ -n "$rev" ] && gcloud run revisions describe "$rev" --region "$REGION" \
+    --format='value(status.imageDigest)' 2>/dev/null || true)"
+  echo "${digest:-$image}"
+}
+
+# The nightly Garmin copy: a Cloud Run job (the service's image, running
+# garmin-mcp-sync) started each night by Cloud Scheduler. No model runs in it.
+sync_job() {
+  local image; image="$(service_image)"
+  [ -n "$image" ] || { echo "Deploy the service first (setup.sh deploy)"; exit 1; }
+  gcloud run jobs deploy "$JOB" --region "$REGION" --image "$image" \
+    --service-account "$SA" --command garmin-mcp-sync \
+    --tasks 1 --max-retries 1 --task-timeout 60m --memory 512Mi --cpu 1 \
+    --set-env-vars "^|^GARMIN_MCP_STORE=firestore|GARMIN_TOKEN_SYNC=store|GARMIN_TOKENS_SEED_FILE=/seed/garmin_tokens.json|GARMIN_TZ=${TZ_NAME}|GARMIN_SYNC_DAYS=4" \
+    --set-secrets "/seed/garmin_tokens.json=garmin-tokens-seed:latest"
+  # Let the service account start the job; Cloud Scheduler signs in as it.
+  gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" \
+    --member="serviceAccount:$SA" --role=roles/run.invoker >/dev/null
+  local uri="https://run.googleapis.com/v2/projects/${PROJECT}/locations/${REGION}/jobs/${JOB}:run"
+  local verb=create
+  gcloud scheduler jobs describe "$SCHEDULE_NAME" --location "$REGION" >/dev/null 2>&1 && verb=update
+  gcloud scheduler jobs "$verb" http "$SCHEDULE_NAME" --location "$REGION" \
+    --schedule "$SYNC_SCHEDULE" --time-zone "$TZ_NAME" \
+    --uri "$uri" --http-method POST --oauth-service-account-email "$SA" >/dev/null
+  echo "Nightly Garmin copy scheduled: '$SYNC_SCHEDULE' ($TZ_NAME), job $JOB."
+}
+
+# Run the copy once now. Optional first argument: how many days back (default 4).
+# Longer windows run as 30-day chunks, each well inside the job's time limit.
+sync_now() {
+  local days="${1:-4}" chunk=30 end start
+  [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 366 ] \
+    || { echo "days must be 1 to 366"; exit 1; }
+  end="$(TZ="$TZ_NAME" date +%F)"
+  while [ "$days" -gt 0 ]; do
+    local n=$(( days < chunk ? days : chunk ))
+    start="$(date -d "$end -$(( n - 1 )) days" +%F)"
+    echo "Copying $start to $end..."
+    gcloud run jobs execute "$JOB" --region "$REGION" --wait \
+      --args="--start,${start},--end,${end}"
+    end="$(date -d "$start -1 day" +%F)"
+    days=$(( days - n ))
+  done
 }
 
 status() {
@@ -126,6 +189,8 @@ case "${1:-}" in
   infra) infra ;;
   garmin-login) garmin_login ;;
   deploy) deploy ;;
+  sync-job) sync_job ;;
+  sync-now) sync_now "${2:-}" ;;
   status) status ;;
-  *) echo "usage: $0 infra|garmin-login|deploy|status"; exit 1 ;;
+  *) echo "usage: $0 infra|garmin-login|deploy|sync-job|sync-now [days]|status"; exit 1 ;;
 esac

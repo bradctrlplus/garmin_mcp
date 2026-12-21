@@ -1,14 +1,19 @@
 # Running on Google Cloud Run
 
-This fork adds two things for a private deployment on Cloud Run:
+This fork adds three things for a private deployment on Cloud Run:
 
 - **Google sign-in in front of the server** (`GARMIN_MCP_AUTH=google`). The
   server acts as its own OAuth authorization server for MCP clients such as
   claude.ai custom connectors, and only issues a token after the person signs
   in with a Google account listed in `GARMIN_MCP_ALLOWED_EMAILS`.
-- **A personal event log** (`GARMIN_EVENT_LOG=true`): `log_event`,
-  `list_events` and `delete_event` tools that keep the user's own events
-  (coffee, meals, naps...) next to their Garmin data.
+- **A personal health log** (`GARMIN_EVENT_LOG=true`): events the user tells
+  the assistant about (food, drinks, caffeine, medicine, sleep, symptoms,
+  injuries, surroundings, blood draws) and measurements (lab results,
+  temperatures, daily severity scores), kept next to their Garmin data. See
+  "Health log" below.
+- **A nightly Garmin copy** (`garmin-mcp-sync`): a Cloud Run job that copies
+  the user's Garmin data into Firestore each night, so analysis reads one
+  database instead of asking Garmin day by day. See "Nightly Garmin copy".
 
 Both keep their state in Firestore (`GARMIN_MCP_STORE=firestore`) so it
 survives instance restarts. OAuth tokens are stored only as SHA-256 hashes;
@@ -69,6 +74,74 @@ Run these in Google Cloud Shell from a clone of this repository.
    this Dockerfile with Cloud Build and deploys it with one instance at most.
    It ends by printing `status`: `/healthz`, `/readyz` and a 401 from `/mcp`.
 5. In claude.ai, add a custom connector with the printed `/mcp` URL.
+6. `deploy/cloudrun/setup.sh sync-job` creates the nightly Garmin copy job and
+   its schedule (run `infra` again first if it was set up before this job
+   existed, to enable Cloud Scheduler). `deploy/cloudrun/setup.sh sync-now 90`
+   copies the last 90 days once, in 30-day runs.
 
 `/healthz` and `/readyz` stay open for probes; they reveal only "up" and
 "logged in".
+
+## Health log
+
+Tools (registered with `GARMIN_EVENT_LOG=true`):
+
+| Tool | What it does |
+| --- | --- |
+| `event_kinds` | The kinds of events, their detail fields, the follow-up questions to ask, and what belongs in Garmin instead (weight, missed workouts, water, blood pressure) |
+| `log_event` | Saves an event: kind, start, optional end, time zone, precision, the user's words, structured details, status, links |
+| `update_event` | Changes an event (for example closes a symptom episode); refused if it changed since it was read; keeps an edit history |
+| `list_events` / `list_open_events` | Events that overlap some dates (spans on every day they touch, open episodes up to now) / open episodes and pending lab draws |
+| `log_measurement` / `list_measurements` | One value at one moment, such as a lab result linked to its draw, with the value as printed, units and the lab's range |
+| `delete_event` / `delete_measurement` | Deletes one record and its history |
+
+- **Versions.** Events saved before schema version 2 (type, at, note,
+  duration) are read as they are; nothing is rewritten.
+- **Retries.** Each save may carry a `client_key`; saving again with the
+  same key returns the saved record. A save also warns when an event of the
+  same kind is within 10 minutes.
+- **Time.** A time without an offset is read in the zone of an open travel
+  event (an open `environment` event with `details.tz`), else `GARMIN_TZ`.
+  Wall times that don't exist or happen twice on a clock-change day are
+  refused. A date alone is saved with precision `day`.
+- **Lab results.** A blood draw is a `lab_draw` event, pending until its
+  results are saved as measurements linked to it; the report PDF stays in the
+  user's own Google Drive and the event keeps only its Drive file id and name.
+- **Privacy.** Notes, details and values are never printed or logged, error
+  messages name the field and not the value, the MCP library's request logging
+  (DEBUG) is kept off, and these records never carry the `delete_after` field
+  that the sign-in collections use for automatic deletion. Tests check all of
+  this. Keep real entries out of this public repository's issues and PRs.
+
+## Nightly Garmin copy
+
+`garmin-mcp-sync` copies today and the 3 days before (Garmin fills in late
+data) into Firestore: one `garmin_days` document per date with the main numbers
+(sleep, HRV, resting heart rate, stress, Body Battery, steps, SpO2,
+respiration, training readiness, hydration), Garmin's full answer per date and
+item in `garmin_raw`, and one document per activity, weigh-in and blood
+pressure reading. Each run is recorded in `garmin_sync_runs`. It uses the same
+stored Garmin tokens as the service and saves refreshed ones back every
+minute. It stops early if Garmin rejects the sign-in or rate-limits it; a
+single item that fails is recorded in the run and doesn't fail the job, so
+Cloud Run retries only runs that couldn't start or copied nothing. It prints
+only counts and item names. No model runs in it.
+
+The read tools `list_garmin_days`, `list_garmin_activities`,
+`list_garmin_weigh_ins`, `get_garmin_copy_raw` and `garmin_copy_status` read
+only this copy.
+
+`setup.sh sync-job` deploys it as the Cloud Run job `garmin-mcp-sync` with
+the service's image and schedules it with Cloud Scheduler at 11:30 PM in
+`GARMIN_TZ` (`SYNC_SCHEDULE` changes that). `setup.sh deploy` keeps the job on
+the service's newest image.
+
+Expected cost is about $0 a month: a run is about 50 Garmin calls a second
+apart, a minute or two of one vCPU (the Cloud Run jobs free tier is 240,000
+vCPU-seconds a month), one Cloud Scheduler job (3 are free per billing
+account), about 100 Firestore writes a night (20,000 a day are free) and a
+few MB of storage a year (1 GiB is free).
+
+If a Garmin refresh happens in the job while a service instance is also up,
+both save their tokens; the newer save wins. The schedule runs late at night
+to keep this rare. If the service later can't sign in, run `garmin-login`.

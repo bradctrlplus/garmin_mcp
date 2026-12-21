@@ -1,4 +1,4 @@
-"""Small document store for the event log and the OAuth sign-in layer.
+"""Small document store for the health log, the nightly Garmin copy and the OAuth sign-in layer.
 
 Two backends:
 
@@ -67,6 +67,18 @@ class MemoryStore:
         docs.sort(key=lambda doc: doc[field])
         return docs[:limit]
 
+    def query_eq(
+        self, collection: str, field: str, value: Any, limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """Documents whose top-level field equals value (unordered)."""
+        with self._lock:
+            docs = [
+                copy.deepcopy(doc)
+                for doc in self._data.get(collection, {}).values()
+                if doc.get(field) == value
+            ]
+        return docs[:limit]
+
 
 class FirestoreStore:
     """Firestore-backed store. Each collection name gets the configured prefix."""
@@ -130,6 +142,18 @@ class FirestoreStore:
             .where(filter=FieldFilter(field, ">=", start))
             .where(filter=FieldFilter(field, "<", end))
             .order_by(field)
+            .limit(limit)
+        )
+        return [snap.to_dict() for snap in query.stream()]
+
+    def query_eq(
+        self, collection: str, field: str, value: Any, limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
+
+        query = (
+            self._col(collection)
+            .where(filter=FieldFilter(field, "==", value))
             .limit(limit)
         )
         return [snap.to_dict() for snap in query.stream()]
